@@ -47,11 +47,22 @@ CREATE TABLE IF NOT EXISTS run_steps (
 
 
 def connect(db_path: str | Path = DEFAULT_TRACE_PATH) -> sqlite3.Connection:
-    """Open runs.db and create runs and run_steps if they are missing."""
-    conn = sqlite3.connect(str(db_path))
+    """Open runs.db and create runs and run_steps if they are missing.
+
+    Readers wait instead of failing when a writer, including DB Browser, holds
+    the file for a moment. The schema script is a write, so it runs only until
+    the tables exist. Polling the chat otherwise fights the agent for the lock.
+    """
+    conn = sqlite3.connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'"
+    ).fetchone()
+    if exists is None:
+        conn.executescript(SCHEMA)
     return conn
 
 def utc_now() -> str:
@@ -95,6 +106,24 @@ def record_start_run(row: dict) -> str:
     row["model"] = model
     row["started_at"] = started_at
     return run_id
+
+
+def record_finish_run(run_id: str, stop_reason: str) -> None:
+    """Close the runs row with a stop reason from the schema check."""
+    run_id = _text(run_id)
+    if not run_id:
+        raise ValueError("run_id is required")
+    if stop_reason not in ("max_turns", "interrupted", "resolved", "escalated", "error"):
+        raise ValueError(f"stop_reason {stop_reason!r} is not allowed")
+    conn = connect()
+    try:
+        conn.execute(
+            "UPDATE runs SET finished_at = ?, stop_reason = ? WHERE id = ?",
+            (utc_now(), stop_reason, run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _json_text(value) -> str | None:

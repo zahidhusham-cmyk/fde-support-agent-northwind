@@ -1,6 +1,7 @@
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 
 import requests
@@ -307,13 +308,19 @@ def check_area_outages(area: str | None = None) -> dict:
 
 ################################################################################
 def pay_bill(bill_id: str) -> dict:
-    """Pay a bill. Pass customer_id and bill_id. The agent can only pay one bill at a time."""
+    """Pay a bill. Pass bill_id. The agent can only pay one bill at a time."""
+    paid_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     conn = connect()
     try:
-        conn.execute("UPDATE bills SET paid = 1 WHERE id = ?", (bill_id,))
+        # overdue must clear in the same update. A paid bill cannot stay overdue.
+        conn.execute(
+            "UPDATE bills SET paid_at = ?, overdue = 0 WHERE id = ?",
+            (paid_at, bill_id),
+        )
+        conn.commit()
     finally:
         conn.close()
-    return {"bill_id": bill_id, "paid": True}
+    return {"bill_id": bill_id, "paid": True, "paid_at": paid_at}
 
 ################################################################################
 def resume_line(line_id: str) -> dict:
@@ -381,6 +388,17 @@ def _ticket_id(correlation_id: str) -> str | None:
     return ticket_id
 
 
+def _local_tickets() -> bool:
+    """Eval writes the temporary SQLite ticket and does not call ServiceNow."""
+    return os.getenv("NORTHWIND_LOCAL_TICKETS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _sqlite_ticket_from_argument(incident_number: str) -> str | None:
+    """TKT-5001 from a bare id or from northwind-seed-TKT-5001."""
+    match = re.search(r"TKT-\d+", incident_number or "")
+    return match.group(0) if match else None
+
+
 def _find_incident(incident_number: str) -> dict:
     """Look up one incident. Returns session, url, and the row, or an error dict."""
     incident_number = (incident_number or "").strip()
@@ -427,6 +445,8 @@ def add_work_note(incident_number: str, note: str) -> dict:
     note = (note or "").strip()
     if not (incident_number or "").strip() or not note:
         return {"error": "pass incident_number and note"}
+    if _local_tickets():
+        return {"incident_number": incident_number.strip(), "work_note": note}
     found = _find_incident(incident_number)
     if "error" in found:
         return found
@@ -474,6 +494,19 @@ def resolve_ticket(incident_number: str, resolution: str) -> dict:
     resolution = (resolution or "").strip()
     if not (incident_number or "").strip() or not resolution:
         return {"error": "pass incident_number and resolution"}
+    if _local_tickets():
+        ticket_id = _sqlite_ticket_from_argument(incident_number)
+        if ticket_id is None:
+            return {"error": f"incident {incident_number} has no SQLite ticket id"}
+        copied = _resolve_sqlite_ticket(f"northwind-seed-{ticket_id}", resolution)
+        if copied.get("sqlite_ticket") is None:
+            return {"error": f"ticket {ticket_id} not found"}
+        return {
+            "incident_number": ticket_id,
+            "state": "resolved",
+            "resolution": resolution,
+            **copied,
+        }
     found = _find_incident(incident_number)
     if "error" in found:
         return found

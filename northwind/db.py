@@ -1,6 +1,7 @@
 """Database helpers: open a connection, create the schema, insert reference data."""
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -30,8 +31,14 @@ CELLS = [
 TABLES = ["plans", "cells", "customers", "lines", "bills", "devices", "tickets"]
 
 
-def connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    """Open a connection with foreign keys on and rows accessible by column name."""
+def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """Open a connection with foreign keys on and rows accessible by column name.
+
+    NORTHWIND_DB selects the file when the caller does not pass a path. Eval
+    sets that to a temporary seed so a trial does not write northwind.db.
+    """
+    if db_path is None:
+        db_path = os.environ.get("NORTHWIND_DB", str(DEFAULT_DB_PATH))
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

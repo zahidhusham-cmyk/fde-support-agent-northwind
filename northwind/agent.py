@@ -2,18 +2,20 @@
 # note some loop function will be passing the ticket to the agent as a parameter. That is TO BE DONE.
 
 import asyncio
+import inspect
 import json
 import os
 import re
 import sys
 import time  # telemetry: tool-call duration
+from collections.abc import Awaitable, Callable
 
 import httpx2
 
 from northwind.carrier_tools import TOOLS, process_tool_call
 from northwind.customer_actions import process_customer_action
 from northwind.integrations import load_env
-from northwind.trace import record_message, record_start_run, record_tool_call  # telemetry
+from northwind.trace import record_finish_run, record_message, record_start_run, record_tool_call  # telemetry
 
 CHAT_INSTRUCTIONS = """
 You are a Northwind Mobile support agent. Customers open tickets because their mobile data is not working. You can see and change the carrier side only: the customer record, bills, the line, the network view, and tower outages. You cannot see or change the phone. Airplane mode, mobile data, data roaming, a restart, a loose SIM, and the handset APN are the customer's to check and fix. Ask them to do those, then call get_network_status again. Do not trust a claim that conflicts with the network view.
@@ -61,15 +63,16 @@ def _line_id(ticket: str) -> str | None:
     return match.group(0) if match else None
 
 
-def _apply_customer_reply(reply: str, line_id: str | None) -> None:
+def _apply_customer_reply(reply: str, line_id: str | None) -> str | None:
     """If the reply is an exact phone action, PATCH the device as the customer.
 
     Any other sentence returns None and is left for the agent. The typed text
-    still goes to the model either way.
+    still goes to the model either way. The returned string is the patch result.
     """
     result = process_customer_action(reply, line_id or "")
     if result:
         print(result, flush=True)
+    return result
 
 
 async def ask_question(agent_message: str) -> str:
@@ -108,13 +111,24 @@ async def complete(
     return response.json()["choices"][0]["message"]
 
 
-def apply_tool_calls(messages: list[dict], assistant: dict, run_id: str) -> None:  # telemetry: run_id
+def _tool_resolved(content: str) -> bool:
+    """True when resolve_ticket returned a resolved ticket and no error."""
+    try:
+        body = json.loads(content)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(body, dict) and "error" not in body and body.get("state") == "resolved"
+
+
+def apply_tool_calls(messages: list[dict], assistant: dict, run_id: str) -> bool:  # telemetry: run_id
     """Run every tool call on this assistant turn and append the JSON results.
 
     The chat API sends each call as function.name plus function.arguments (a JSON
     string). process_tool_call expects name and a parameters dict, and returns
-    the string that goes in the tool message.
+    the string that goes in the tool message. Returns True when a tool resolved
+    the ticket.
     """
+    resolved = False
     for call in assistant["tool_calls"]:
         function = call.get("function") or {}
         name = function.get("name") or call.get("name")
@@ -145,6 +159,9 @@ def apply_tool_calls(messages: list[dict], assistant: dict, run_id: str) -> None
             "result": content,
             "latency": latency_ms,
         })
+        if name == "resolve_ticket" and _tool_resolved(content):
+            resolved = True
+    return resolved
 
 
 def _trace_row(ticket: str) -> dict:  # telemetry
@@ -163,12 +180,40 @@ def _trace_row(ticket: str) -> dict:  # telemetry
     }
 
 
-async def load_ticket(ticket: str):
+async def _collect_reply(
+    agent_message: str,
+    reply: Callable[[str], str | Awaitable[str]] | None,
+) -> str:
+    """Show the agent's text, then read the terminal or call the reply function.
+
+    An async reply is awaited so a web request can supply the answer without
+    blocking the server loop.
+    """
+    print(agent_message, flush=True)
+    print(flush=True)
+    if reply is None:
+        return await asyncio.to_thread(_read_reply, "> ")
+    answer = reply(agent_message)
+    if inspect.isawaitable(answer):
+        answer = await answer
+    print(f"> {answer}", flush=True)
+    return answer
+
+
+async def load_ticket(
+    ticket: str,
+    reply: Callable[[str], str | Awaitable[str]] | None = None,
+    on_run: Callable[[str], None] | None = None,
+    on_notice: Callable[[str], None] | None = None,
+) -> str:
     """Greet once, wait until the user starts, then investigate.
 
     An outer loop will pass the ticket in. The greeting is a single call outside
     the loop. The loop is the investigation: tool calls run there without
-    waiting, and questions to the user still go through ask_question.
+    waiting, and questions to the user still wait for a reply.
+
+    reply replaces the terminal. Dispatch leaves it empty. Returns the stop
+    reason: resolved or max_turns.
     """
     load_env()
     api_key = os.getenv("XAI_API_KEY", "").strip()
@@ -183,34 +228,48 @@ async def load_ticket(ticket: str):
     # telemetry: open the runs row, then store the ticket as the first user step
     row = _trace_row(ticket)
     run_id = record_start_run(row)
+    if on_run:
+        on_run(run_id)
     record_message(run_id, "user", ticket)
     line_id = _line_id(ticket)
+    stop_reason = "max_turns"
 
-    async with httpx2.AsyncClient(timeout=60) as client:
-        # One greeting. No tools, and not part of the investigation loop.
-        greeting = await complete(client, api_key, messages)
-        messages.append(greeting)
-        greeting_text = (greeting.get("content") or "").strip()
-        if not greeting_text:
-            raise RuntimeError("Model returned no greeting.")
-        record_message(run_id, "agent", greeting_text)  # telemetry
-        started = await ask_question(greeting_text)
-        record_message(run_id, "user", started)  # telemetry
-        messages.append({"role": "user", "content": started})
+    try:
+        async with httpx2.AsyncClient(timeout=60) as client:
+            # One greeting. No tools, and not part of the investigation loop.
+            greeting = await complete(client, api_key, messages)
+            messages.append(greeting)
+            greeting_text = (greeting.get("content") or "").strip()
+            if not greeting_text:
+                raise RuntimeError("Model returned no greeting.")
+            record_message(run_id, "agent", greeting_text)  # telemetry
+            started = await _collect_reply(greeting_text, reply)
+            record_message(run_id, "user", started)  # telemetry
+            messages.append({"role": "user", "content": started})
 
-        for _ in range(MAX_TURNS):
-            assistant = await complete(client, api_key, messages, tools=TOOLS)
-            messages.append(assistant)
-            # Tool calls stay in this loop and do not wait on the user.
-            if assistant.get("tool_calls"):
-                apply_tool_calls(messages, assistant, run_id)  # telemetry: run_id is only for the trace
-                continue
-            text = (assistant.get("content") or "").strip()
-            if not text:
-                raise RuntimeError("Model returned no text to show the user.")
-            record_message(run_id, "agent", text)  # telemetry
-            answer = await ask_question(text)
-            _apply_customer_reply(answer, line_id)
-            record_message(run_id, "user", answer)  # telemetry
-            messages.append({"role": "user", "content": answer})
-    raise RuntimeError(f"Stopped after {MAX_TURNS} investigation turns.")
+            for _ in range(MAX_TURNS):
+                assistant = await complete(client, api_key, messages, tools=TOOLS)
+                messages.append(assistant)
+                # Tool calls stay in this loop and do not wait on the user.
+                if assistant.get("tool_calls"):
+                    # telemetry: run_id is only for the trace
+                    if apply_tool_calls(messages, assistant, run_id):
+                        stop_reason = "resolved"
+                        break
+                    continue
+                text = (assistant.get("content") or "").strip()
+                if not text:
+                    raise RuntimeError("Model returned no text to show the user.")
+                record_message(run_id, "agent", text)  # telemetry
+                answer = await _collect_reply(text, reply)
+                notice = _apply_customer_reply(answer, line_id)
+                if notice and on_notice:
+                    on_notice(notice)
+                record_message(run_id, "user", answer)  # telemetry
+                messages.append({"role": "user", "content": answer})
+    except Exception:
+        record_finish_run(run_id, "error")  # telemetry
+        raise
+    record_finish_run(run_id, stop_reason)  # telemetry
+    print(f"Stopped: {stop_reason}", flush=True)
+    return stop_reason
